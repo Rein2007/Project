@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sistem Irigasi Fuzzy Sugeno — Demo</title>
+  <style>
+    :root{
+      --bg:#0f172a; --card:#0b1220; --muted:#9aa6c0; --accent:#60a5fa;
+      --glass: rgba(255,255,255,0.03);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:linear-gradient(180deg,#071028 0%, #08243a 100%);color:#e6eef8;min-height:100vh;padding:28px;}
+    .container{max-width:980px;margin:0 auto}
+    header{display:flex;align-items:center;gap:16px}
+    h1{margin:0;font-size:20px}
+    p.lead{margin:4px 0 18px;color:var(--muted)}
+    .card{background:var(--card);padding:20px;border-radius:14px;box-shadow:0 8px 30px rgba(2,6,23,0.6);margin-bottom:18px}
+    .grid{display:grid;gap:12px}
+    .grid.cols-3{grid-template-columns:repeat(3,1fr)}
+    label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
+    input[type=range]{width:100%}
+    .value{font-weight:600;color:#fff;margin-top:6px}
+    .btn{background:var(--accent);border:none;padding:10px 14px;border-radius:10px;color:#04263a;font-weight:700;cursor:pointer}
+    .result{font-size:28px;font-weight:700;color:#ade8ff}
+    pre{background:rgba(255,255,255,0.03);padding:12px;border-radius:8px;overflow:auto;font-size:13px;color:var(--muted)}
+    .footer{font-size:13px;color:var(--muted);margin-top:10px}
+    @media (max-width:700px){.grid.cols-3{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Sistem Irigasi — Fuzzy Sugeno (Demo)</h1>
+        <p class="lead">Masukkan nilai cuaca lalu tekan <strong>Hitung</strong>. Hasil: rekomendasi kebutuhan irigasi (liter / m²).</p>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="grid cols-3">
+        <div>
+          <label>Suhu (°C)</label>
+          <input id="temp" type="range" min="0" max="50" value="28" />
+          <div class="value" id="tempVal">28 °C</div>
+        </div>
+        <div>
+          <label>Kelembapan (%)</label>
+          <input id="hum" type="range" min="0" max="100" value="45" />
+          <div class="value" id="humVal">45 %</div>
+        </div>
+        <div>
+          <label>Curah Hujan (mm/hari)</label>
+          <input id="rain" type="range" min="0" max="50" value="0" />
+          <div class="value" id="rainVal">0 mm</div>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:8px;margin-top:14px;align-items:center">
+        <button class="btn" id="calcBtn">Hitung</button>
+        <div>
+          <div style="color:var(--muted);font-size:12px">Rekomendasi</div>
+          <div class="result" id="output">—</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3 style="margin-top:0">Catatan & pengembangan</h3>
+      <ul style="color:var(--muted);line-height:1.6">
+        <li>Aturan dan nilai output (liter/m²) dapat di-tune sesuai komoditas tanaman.</li>
+        <li>Bisa dikoneksikan ke backend untuk menyimpan riwayat atau ke sensor IoT untuk input real-time.</li>
+        <li>Jika mau output dalam mm atau total liter (untuk area), tinggal kalikan dengan luas.</li>
+      </ul>
+    </section>
+
+    <div class="footer">Butuh versi dengan server (Flask / Node) atau aplikasi Android? Ketik saja — saya bantu buatkan.</div>
+  </div>
+
+<script>
+/*
+  Fuzzy Sugeno demo:
+  - Inputs: temperature (0..50), humidity (0..100), rain (0..50)
+  - Membership functions: triangles/trapezoids
+  - Rules: finite set mapping to constant outputs (liters per m^2)
+  - Aggregation: weighted average (Sugeno)
+*/
+
+// --- Helpers: membership functions ---
+function trap(x, a, b, c, d){
+  // trapezoid with (a<=b<=c<=d)
+  if(x <= a) return 0;
+  if(x <= b) return (x-a)/(b-a);
+  if(x <= c) return 1;
+  if(x <= d) return (d-x)/(d-c);
+  return 0;
+}
+function tri(x, a, b, c){
+  if(x <= a || x >= c) return 0;
+  if(x <= b) return (x - a) / (b - a);
+  return (c - x) / (c - b);
+}
+
+// --- Define fuzzy sets for each input ---
+// Temperature (°C): low, medium, high
+function temp_low(t){ return trap(t, -10, -10, 18, 23); }      // <=18 cold
+function temp_med(t){ return tri(t, 20, 27, 34); }             // around 27
+function temp_high(t){ return trap(t, 30, 35, 60, 60); }       // >=35 hot
+
+// Humidity (%): low, medium, high
+function hum_low(h){ return trap(h, -10, -10, 30, 45); }
+function hum_med(h){ return tri(h, 40, 55, 70); }
+function hum_high(h){ return trap(h, 65, 75, 110, 110); }
+
+// Rain (mm/day): none, light, heavy
+function rain_none(r){ return trap(r, -10, -10, 0, 3); }
+function rain_light(r){ return tri(r, 1, 6, 12); }
+function rain_heavy(r){ return trap(r, 8, 15, 60, 60); }
+
+// --- Rule base ---
+// Each rule: conditions (tempSet, humSet, rainSet) => output (liters per m^2)
+// Output examples: 0 (no irrigation), 5 (very low), 15 (medium), 30 (high)
+const rules = [
+  // If rain heavy => no irrigation
+  {t:'any', h:'any', r:'heavy', out:0},
+
+  // Hot, dry, no rain -> high irrigation
+  {t:'high', h:'low', r:'none', out:30},
+
+  // Hot, medium hum, no rain -> high
+  {t:'high', h:'med', r:'none', out:25},
+
+  // High humidity reduces need
+  {t:'high', h:'high', r:'none', out:10},
+
+  // Medium temp, low hum, no rain -> medium
+  {t:'med', h:'low', r:'none', out:20},
+
+  // Medium temp, med hum -> medium-low
+  {t:'med', h:'med', r:'none', out:12},
+
+  // Low temp -> low irrigation
+  {t:'low', h:'low', r:'none', out:10},
+  {t:'low', h:'med', r:'none', out:5},
+  {t:'low', h:'high', r:'none', out:0},
+
+  // Light rain reduces need significantly
+  {t:'any', h:'any', r:'light', out:5},
+
+  // Defaults (catch-all)
+  {t:'any', h:'any', r:'any', out:8}
+];
+
+// --- Evaluate degree for named sets ---
+function degFor(setName, input, type){
+  // type: 'temp' | 'hum' | 'rain'
+  if(setName === 'any') return 1;
+  if(type === 'temp'){
+    if(setName === 'low') return temp_low(input);
+    if(setName === 'med') return temp_med(input);
+    if(setName === 'high') return temp_high(input);
+  } else if(type === 'hum'){
+    if(setName === 'low') return hum_low(input);
+    if(setName === 'med') return hum_med(input);
+    if(setName === 'high') return hum_high(input);
+  } else if(type === 'rain'){
+    if(setName === 'none') return rain_none(input);
+    if(setName === 'light') return rain_light(input);
+    if(setName === 'heavy') return rain_heavy(input);
+  }
+  return 0;
+}
+
+// --- Sugeno aggregation (weighted average) ---
+function computeSugeno(temp, hum, rain){
+  const log = [];
+  let numerator = 0, denom = 0;
+
+  // compute all rule influences
+  rules.forEach((r,i) => {
+    const dt = degFor(r.t, temp, 'temp');
+    const dh = degFor(r.h, hum, 'hum');
+    const dr = degFor(r.r, rain, 'rain');
+    // for AND use min operator
+    const firing = Math.min(dt, dh, dr);
+
+    if(firing > 0){
+      numerator += firing * r.out;
+      denom += firing;
+      log.push(`Rule ${i+1}: IF temp=${r.t} (deg ${round(dt)}) AND hum=${r.h} (deg ${round(dh)}) AND rain=${r.r} (deg ${round(dr)}) => out=${r.out}  | firing=${round(firing)}`);
+    } else {
+      log.push(`Rule ${i+1}: NOT fired (firing=0)`);
+    }
+  });
+
+  const result = denom === 0 ? 0 : numerator / denom;
+  return {result, log};
+}
+
+function round(v){ return Math.round(v*100)/100; }
+
+// --- UI wiring ---
+const tempEl = document.getElementById('temp');
+const humEl = document.getElementById('hum');
+const rainEl = document.getElementById('rain');
+const tempVal = document.getElementById('tempVal');
+const humVal = document.getElementById('humVal');
+const rainVal = document.getElementById('rainVal');
+const calcBtn = document.getElementById('calcBtn');
+const outputEl = document.getElementById('output');
+const logEl = document.getElementById('log');
+
+function updateDisplays(){
+  tempVal.textContent = `${tempEl.value} °C`;
+  humVal.textContent = `${humEl.value} %`;
+  rainVal.textContent = `${rainEl.value} mm`;
+}
+[tempEl, humEl, rainEl].forEach(el => el.addEventListener('input', updateDisplays));
+updateDisplays();
+
+calcBtn.addEventListener('click', () => {
+  const t = Number(tempEl.value);
+  const h = Number(humEl.value);
+  const r = Number(rainEl.value);
+  const {result, log} = computeSugeno(t,h,r);
+
+  outputEl.textContent = `${round(result)} L/m²`;
+  let txt = `Input -> Temp: ${t}°C, Humidity: ${h}%, Rain: ${r} mm\n\n`;
+  txt += log.join('\n') + '\n\n';
+  txt += `Weighted average result: ${round(result)} L/m²\n\n`;
+  txt += 'Interpretasi: contoh -> area 10 m² => total ' + round(result*10) + ' L';
+  logEl.textContent = txt;
+});
+
+// allow Enter key to calculate quickly
+document.addEventListener('keydown', (e) => {
+  if(e.key === 'Enter') calcBtn.click();
+});
+</script>
+</body>
+</html>
